@@ -429,8 +429,20 @@ class GenericBLEHRMonitor:
     async def _connect_once(self) -> None:
         import bleak
 
-        target = self.mac
-        if not target:
+        target: object = None
+        if self.mac:
+            dev = await bleak.BleakScanner.find_device_by_address(self.mac, timeout=6.0)
+            if dev is None:
+                devs = await bleak.BleakScanner.discover(timeout=5.0, return_adv=True)
+                for d, _adv in devs.values():
+                    if d.address.upper() == self.mac.upper():
+                        dev = d
+                        break
+            if dev is None:
+                self._log(f"[ble-hr] {self.mac} not advertising right now")
+                return
+            target = dev
+        else:
             rows = await scan_ble_hr_devices(timeout=6.0)
             preferred = [r for r in rows if r[0] == "ble_hr"] or [r for r in rows if r[0] == "miband7"]
             if not preferred:
@@ -465,7 +477,7 @@ class GenericBLEHRMonitor:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self._log(f"[ble-hr] {exc}")
+                self._log(f"[ble-hr] {str(exc) or type(exc).__name__}")
             for _ in range(30):
                 if self._stopped():
                     break
@@ -861,12 +873,19 @@ class MiBand7BLEMonitor:
 
         if self.mac:
             await self._release_bluez_connection(self.mac)
-            dev = await bleak.BleakScanner.find_device_by_address(self.mac, timeout=8.0)
+            dev = await bleak.BleakScanner.find_device_by_address(self.mac, timeout=7.0)
             if dev is not None:
                 return dev
             if await self._release_bluez_connection(self.mac):
-                dev = await bleak.BleakScanner.find_device_by_address(self.mac, timeout=8.0)
-            return dev or self.mac
+                dev = await bleak.BleakScanner.find_device_by_address(self.mac, timeout=7.0)
+                if dev is not None:
+                    return dev
+            # Fallback full discover pass (handles bluez address filter edge cases on some adapters)
+            devs = await bleak.BleakScanner.discover(timeout=5.0, return_adv=True)
+            for d, _adv in devs.values():
+                if d.address.upper() == self.mac.upper():
+                    return d
+            return None
 
         matches = await scan_miband_devices(timeout=6.0)
         huami = [m for m in matches if m[0]]
@@ -1071,6 +1090,20 @@ class MiBand7BLEMonitor:
                     if not disconnected_ev.is_set() and not self._stopped():
                         await self._write_char(client, UUID_HR_CONTROL, b"\x16")
 
+    async def _is_paired_in_bluez(self, mac: str) -> bool:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "bluetoothctl",
+                "info",
+                mac,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=3.0)
+            return b"Paired: yes" in stdout
+        except Exception:
+            return False
+
     async def run_forever(self) -> None:
         while not self._stopped():
             try:
@@ -1078,7 +1111,11 @@ class MiBand7BLEMonitor:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self._log(f"[miband7] {exc}")
+                err = str(exc) or type(exc).__name__
+                if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) and self.mac:
+                    if await self._is_paired_in_bluez(self.mac):
+                        err = f"{err} (band is Paired/HID in BlueZ; run: bluetoothctl remove {self.mac})"
+                self._log(f"[miband7] {err}")
             for _ in range(30):
                 if self._stopped():
                     break
