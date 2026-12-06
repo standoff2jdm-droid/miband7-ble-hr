@@ -411,11 +411,17 @@ class GenericBLEHRMonitor:
         on_bpm: Callable[[int], None],
         log_fn: Optional[Callable[[str], None]] = None,
         stop_event: Optional[threading.Event] = None,
+        status_cb: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.mac = mac
         self.on_bpm = on_bpm
         self.log_fn = log_fn
         self.stop_event = stop_event
+        self.status_cb = status_cb
+
+    def _set_status(self, code: str) -> None:
+        if self.status_cb is not None:
+            self.status_cb(code)
 
     def _log(self, msg: str) -> None:
         if self.log_fn is not None:
@@ -429,6 +435,7 @@ class GenericBLEHRMonitor:
     async def _connect_once(self) -> None:
         import bleak
 
+        self._set_status("scanning")
         target: object = None
         if self.mac:
             dev = await bleak.BleakScanner.find_device_by_address(self.mac, timeout=6.0)
@@ -439,6 +446,7 @@ class GenericBLEHRMonitor:
                         dev = d
                         break
             if dev is None:
+                self._set_status("not_advertising")
                 self._log(f"[ble-hr] {self.mac} not advertising right now")
                 return
             target = dev
@@ -446,6 +454,7 @@ class GenericBLEHRMonitor:
             rows = await scan_ble_hr_devices(timeout=6.0)
             preferred = [r for r in rows if r[0] == "ble_hr"] or [r for r in rows if r[0] == "miband7"]
             if not preferred:
+                self._set_status("not_advertising")
                 self._log("[ble-hr] no standard 0x180D heart rate sensor found")
                 return
             target = preferred[0][2]
@@ -456,19 +465,24 @@ class GenericBLEHRMonitor:
         def on_hr(_char, raw: bytearray) -> None:
             bpm = parse_hr_measurement(bytes(raw))
             if bpm > 0:
+                self._set_status("ok")
                 self.on_bpm(bpm)
 
+        self._set_status("connecting")
         self._log(f"[ble-hr] connecting to {target}...")
         async with bleak.BleakClient(target, disconnected_callback=lambda _c: disconnected.set(), timeout=15.0) as client:
             if client.services.get_characteristic(UUID_HR_MEASURE) is None:
                 raise RuntimeError("Device does not expose standard 0x2A37 HR characteristic")
             await client.start_notify(UUID_HR_MEASURE, on_hr)
+            self._set_status("warmup")
             self._log("[ble-hr] subscribed to 0x2A37 heart rate notifications")
             while not disconnected.is_set() and not self._stopped():
                 try:
                     await asyncio.wait_for(disconnected.wait(), timeout=1.0)
                 except asyncio.TimeoutError:
                     pass
+        if not self._stopped():
+            self._set_status("disconnected")
 
     async def run_forever(self) -> None:
         while not self._stopped():
@@ -477,6 +491,7 @@ class GenericBLEHRMonitor:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                self._set_status("disconnected")
                 self._log(f"[ble-hr] {str(exc) or type(exc).__name__}")
             for _ in range(30):
                 if self._stopped():
@@ -805,6 +820,7 @@ class MiBand7BLEMonitor:
         debug: bool = False,
         log_fn: Optional[Callable[[str], None]] = None,
         stop_event: Optional[threading.Event] = None,
+        status_cb: Optional[Callable[[str], None]] = None,
     ):
         self.mac = mac
         self.auth_key = auth_key
@@ -812,10 +828,15 @@ class MiBand7BLEMonitor:
         self.debug = debug
         self.log_fn = log_fn
         self.stop_event = stop_event
+        self.status_cb = status_cb
         self.encoder = Huami2021Encoder(mtu=23)
         self.decoder = Huami2021Decoder()
         self.services: dict[int, bool] = {}
         self._write_lock = asyncio.Lock()
+
+    def _set_status(self, code: str) -> None:
+        if self.status_cb is not None:
+            self.status_cb(code)
 
     def _log(self, msg: str) -> None:
         if self.log_fn is not None:
@@ -898,8 +919,10 @@ class MiBand7BLEMonitor:
     async def _connect_once(self) -> None:
         import bleak
 
+        self._set_status("scanning")
         target = await self._resolve_target()
         if not target:
+            self._set_status("not_advertising")
             self._log("[miband7] band not advertising (turn off phone Bluetooth first)")
             return
 
@@ -974,18 +997,22 @@ class MiBand7BLEMonitor:
                 self._log(f"[ble hr] {raw_bytes.hex()} -> {bpm}")
             if bpm > 0:
                 last_2a37_at[0] = time.monotonic()
+                self._set_status("ok")
                 self.on_bpm(bpm)
 
         def on_disc(_client) -> None:
             disconnected_ev.set()
 
+        self._set_status("connecting")
         self._log(f"[miband7] connecting to {target}...")
         async with bleak.BleakClient(target, disconnected_callback=on_disc, timeout=15.0) as client:
             await client.start_notify(UUID_CHUNKED_READ, on_chunked_notify)
 
+            self._set_status("authenticating")
             init_cmd = bytes([0x04, 0x02, 0x00, 0x02]) + pub_ec
             await self._send_endpoint(client, EP_AUTH, init_cmd, encrypt=False)
             await asyncio.wait_for(auth_fut, timeout=12.0)
+            self._set_status("warmup")
             self._log("[miband7] authenticated OK")
 
             await self._send_endpoint(client, EP_SERVICES, b"\x03", encrypt=False)
@@ -1062,7 +1089,10 @@ class MiBand7BLEMonitor:
                             if (now - last_2a37_at[0]) > 5.0:
                                 bpm = ppg.estimate(now)
                                 if bpm > 0:
+                                    self._set_status("ok")
                                     self.on_bpm(bpm)
+                                else:
+                                    self._set_status(ppg.last_status)
                 finally:
                     if client.is_connected:
                         if has_raw_sensor:
@@ -1115,6 +1145,7 @@ class MiBand7BLEMonitor:
                 if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) and self.mac:
                     if await self._is_paired_in_bluez(self.mac):
                         err = f"{err} (band is Paired/HID in BlueZ; run: bluetoothctl remove {self.mac})"
+                self._set_status("disconnected")
                 self._log(f"[miband7] {err}")
             for _ in range(30):
                 if self._stopped():
