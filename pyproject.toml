@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "miband7-ble-hr"
+version = "0.1.0"
+description = "Pure-Python BLE library & CLI for live heart rate streaming from Xiaomi Mi Band 7 (Huami 2021 ECDH) and standard 0x180D HR monitors."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [{ name = "xzen", email = "standoff2jdm@gmail.com" }]
+dependencies = [
+    "bleak>=0.22",
+    "cryptography>=42.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+miband7-ble-hr = "miband7_ble_hr.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/standoff2jdm-droid/miband7-ble-hr"
+Repository = "https://github.com/standoff2jdm-droid/miband7-ble-hr"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
