@@ -402,6 +402,46 @@ async def scan_miband_devices(timeout: float = 6.0):
     return [(kind == "miband7", rssi, addr, name, uuids) for kind, rssi, addr, name, uuids in rows]
 
 
+async def _run_bluetoothctl(*args: str, timeout: float = 4.0) -> tuple[int, str]:
+    """Run a non-interactive bluetoothctl command and return (returncode, stdout)."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "bluetoothctl",
+            *args,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        return (proc.returncode if proc.returncode is not None else -1), stdout.decode("utf-8", errors="ignore")
+    except Exception:
+        return -1, ""
+
+
+async def _bluez_device_flags(mac: str) -> tuple[bool, bool]:
+    """Return (paired, connected) state for a MAC in BlueZ."""
+    rc, out = await _run_bluetoothctl("info", mac, timeout=3.0)
+    if rc != 0 and not out:
+        return False, False
+    return ("Paired: yes" in out), ("Connected: yes" in out)
+
+
+async def _release_bluez_device(mac: str, remove_if_paired: bool = False) -> str:
+    """Disconnect or unpair a MAC held by BlueZ so direct BLE GATT can connect."""
+    paired, connected = await _bluez_device_flags(mac)
+    if paired and remove_if_paired:
+        rc, _ = await _run_bluetoothctl("remove", mac, timeout=5.0)
+        if rc == 0:
+            await asyncio.sleep(1.0)
+            return "removed"
+    if connected:
+        rc, _ = await _run_bluetoothctl("disconnect", mac, timeout=5.0)
+        if rc == 0:
+            await asyncio.sleep(1.0)
+            return "disconnected"
+    return ""
+
+
 class GenericBLEHRMonitor:
     """Standard Bluetooth SIG 0x180D / 0x2A37 Heart Rate monitor (no auth key needed)."""
 
@@ -833,6 +873,7 @@ class MiBand7BLEMonitor:
         self.decoder = Huami2021Decoder()
         self.services: dict[int, bool] = {}
         self._write_lock = asyncio.Lock()
+        self._last_mac: Optional[str] = mac.strip().upper() if mac else None
 
     def _set_status(self, code: str) -> None:
         if self.status_cb is not None:
@@ -859,52 +900,32 @@ class MiBand7BLEMonitor:
         for chunk in self.encoder.encode_chunks(endpoint, data, encrypt=encrypt):
             await self._write_char(client, UUID_CHUNKED_WRITE, chunk)
 
-    async def _release_bluez_connection(self, mac: str) -> bool:
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "bluetoothctl",
-                "info",
-                mac,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=3.0)
-        except Exception:
-            return False
-        if b"Connected: yes" not in stdout:
-            return False
-        if self.debug:
-            self._log(f"[miband7] {mac} held in BlueZ; disconnecting to resume advertising")
-        try:
-            disc = await asyncio.create_subprocess_exec(
-                "bluetoothctl",
-                "disconnect",
-                mac,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await asyncio.wait_for(disc.communicate(), timeout=5.0)
-        except Exception:
-            return False
-        await asyncio.sleep(1.0)
-        return True
+    async def _release_bluez_connection(self, mac: str, remove_if_paired: bool = False) -> str:
+        action = await _release_bluez_device(mac, remove_if_paired=remove_if_paired)
+        if action == "removed":
+            self._log(f"[miband7] cleared BlueZ HID pairing (bluetoothctl remove {mac})")
+        elif action == "disconnected" and self.debug:
+            self._log(f"[miband7] {mac} held in BlueZ; disconnected to resume advertising")
+        return action
 
     async def _resolve_target(self):
         import bleak
 
         if self.mac:
-            await self._release_bluez_connection(self.mac)
-            dev = await bleak.BleakScanner.find_device_by_address(self.mac, timeout=7.0)
+            mac = self.mac.strip().upper()
+            self._last_mac = mac
+            await self._release_bluez_connection(mac, remove_if_paired=True)
+            dev = await bleak.BleakScanner.find_device_by_address(mac, timeout=7.0)
             if dev is not None:
                 return dev
-            if await self._release_bluez_connection(self.mac):
-                dev = await bleak.BleakScanner.find_device_by_address(self.mac, timeout=7.0)
+            if await self._release_bluez_connection(mac, remove_if_paired=True):
+                dev = await bleak.BleakScanner.find_device_by_address(mac, timeout=7.0)
                 if dev is not None:
                     return dev
             # Fallback full discover pass (handles bluez address filter edge cases on some adapters)
             devs = await bleak.BleakScanner.discover(timeout=5.0, return_adv=True)
             for d, _adv in devs.values():
-                if d.address.upper() == self.mac.upper():
+                if d.address.upper() == mac:
                     return d
             return None
 
@@ -913,6 +934,8 @@ class MiBand7BLEMonitor:
         if not huami:
             return None
         addr = huami[0][2]
+        self._last_mac = addr
+        await self._release_bluez_connection(addr, remove_if_paired=True)
         self._log(f"[miband7] auto-selected {addr} ({huami[0][3]})")
         return addr
 
@@ -1121,33 +1144,26 @@ class MiBand7BLEMonitor:
                         await self._write_char(client, UUID_HR_CONTROL, b"\x16")
 
     async def _is_paired_in_bluez(self, mac: str) -> bool:
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "bluetoothctl",
-                "info",
-                mac,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=3.0)
-            return b"Paired: yes" in stdout
-        except Exception:
-            return False
+        paired, _ = await _bluez_device_flags(mac)
+        return paired
 
     async def run_forever(self) -> None:
         while not self._stopped():
+            retry_ticks = 30
             try:
                 await self._connect_once()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 err = str(exc) or type(exc).__name__
-                if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) and self.mac:
-                    if await self._is_paired_in_bluez(self.mac):
-                        err = f"{err} (band is Paired/HID in BlueZ; run: bluetoothctl remove {self.mac})"
+                mac = self._last_mac or (self.mac.strip().upper() if self.mac else None)
+                if mac and await self._is_paired_in_bluez(mac):
+                    action = await self._release_bluez_connection(mac, remove_if_paired=True)
+                    if action == "removed":
+                        retry_ticks = 10
                 self._set_status("disconnected")
                 self._log(f"[miband7] {err}")
-            for _ in range(30):
+            for _ in range(retry_ticks):
                 if self._stopped():
                     break
                 await asyncio.sleep(0.1)

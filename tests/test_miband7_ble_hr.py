@@ -77,3 +77,52 @@ def test_config_roundtrip_and_cli_formatters(monkeypatch, tmp_path):
     assert rssi_quality(-70) == ("GOOD", 45)
     assert rssi_quality(-80) == ("FAIR", 27)
     assert rssi_quality(-92)[0] == "WEAK"
+
+
+def test_bluez_auto_remove_when_paired(monkeypatch):
+    import asyncio
+    import threading
+    from miband7_ble_hr import MiBand7BLEMonitor
+
+    calls: list[tuple[str, ...]] = []
+    paired = {"val": True}
+    sleep_orig = asyncio.sleep
+
+    async def fake_btctl(*args: str, timeout: float = 4.0) -> tuple[int, str]:
+        calls.append(args)
+        if args[0] == "info":
+            if paired["val"]:
+                return 0, "Device AA:BB:CC:DD:EE:FF\n\tPaired: yes\n\tConnected: yes\n"
+            return 0, "Device AA:BB:CC:DD:EE:FF\n\tPaired: no\n\tConnected: no\n"
+        if args[0] == "remove":
+            paired["val"] = False
+            return 0, "Device has been removed\n"
+        return 0, ""
+
+    monkeypatch.setattr(miband7_ble, "_run_bluetoothctl", fake_btctl)
+    monkeypatch.setattr(asyncio, "sleep", lambda _s: sleep_orig(0))
+
+    logs: list[str] = []
+    stop_ev = threading.Event()
+    mon = MiBand7BLEMonitor("AA:BB:CC:DD:EE:FF", bytes(16), lambda _bpm: None, log_fn=logs.append, stop_event=stop_ev)
+
+    async def fail_once():
+        raise TimeoutError("simulated timeout")
+
+    async def run():
+        paired["val"] = True
+        monkeypatch.setattr(mon, "_connect_once", fail_once)
+        orig_log = logs.append
+
+        def stop_on_err(msg: str) -> None:
+            orig_log(msg)
+            if "simulated timeout" in msg:
+                stop_ev.set()
+
+        mon.log_fn = stop_on_err
+        await mon.run_forever()
+
+    asyncio.run(run())
+    assert ("remove", "AA:BB:CC:DD:EE:FF") in calls
+    assert not paired["val"]
+    assert any("cleared BlueZ HID pairing" in ln for ln in logs)
