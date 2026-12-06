@@ -63,6 +63,11 @@ miband7-ble-hr --source miband7 --format json
 
 # Optional local HTTP JSON server for OBS / overlays (GET /bpm)
 miband7-ble-hr --source miband7 --http 127.0.0.1:8787
+
+# Real-time low-latency BLE signal strength / antenna tuning monitor
+ble-rssi               # follows saved Mi Band 7 MAC (~100ms updates)
+ble-rssi --all         # live radar of all nearby BLE devices
+ble-rssi --json        # NDJSON RSSI stream
 ```
 
 ## Embed in Your Own Python Project

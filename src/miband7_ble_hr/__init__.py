@@ -17,6 +17,7 @@ from .miband7_ble import (
     scan_ble_hr_devices,
     test_hr_sensor_once,
 )
+from .rssi import RssiSample, rssi_quality, stream_ble_rssi
 
 __version__ = "0.1.0"
 
@@ -27,13 +28,16 @@ __all__ = [
     "Huami2021Encoder",
     "MiBand7BLEMonitor",
     "PPGHeartRateEstimator",
+    "RssiSample",
     "ecdh_generate_keypair",
     "ecdh_shared_secret",
     "load_miband7_config",
     "parse_auth_key",
     "parse_hr_measurement",
     "parse_services_list",
+    "rssi_quality",
     "save_miband7_config",
     "scan_ble_hr_devices",
+    "stream_ble_rssi",
     "test_hr_sensor_once",
 ]

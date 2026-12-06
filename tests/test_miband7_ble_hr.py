@@ -15,6 +15,7 @@ from miband7_ble_hr import (
     parse_auth_key,
     parse_hr_measurement,
     parse_services_list,
+    rssi_quality,
     save_miband7_config,
 )
 from miband7_ble_hr import miband7_ble
@@ -71,3 +72,8 @@ def test_config_roundtrip_and_cli_formatters(monkeypatch, tmp_path):
     parsed = json.loads(format_sample(76, "ble_hr", True, "json", ts=1000.0))
     assert parsed == {"bpm": 76, "connected": True, "source": "ble_hr", "ts": 1000.0}
     assert "76 BPM" in format_sample(76, "miband7", True, "text", ts=1000.0)
+
+    assert rssi_quality(-55) == ("EXCELLENT", 73)
+    assert rssi_quality(-70) == ("GOOD", 45)
+    assert rssi_quality(-80) == ("FAIR", 27)
+    assert rssi_quality(-92)[0] == "WEAK"
