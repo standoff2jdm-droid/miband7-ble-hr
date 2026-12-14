@@ -914,11 +914,11 @@ class MiBand7BLEMonitor:
         if self.mac:
             mac = self.mac.strip().upper()
             self._last_mac = mac
-            await self._release_bluez_connection(mac, remove_if_paired=True)
+            await self._release_bluez_connection(mac, remove_if_paired=False)
             dev = await bleak.BleakScanner.find_device_by_address(mac, timeout=7.0)
             if dev is not None:
                 return dev
-            if await self._release_bluez_connection(mac, remove_if_paired=True):
+            if await self._release_bluez_connection(mac, remove_if_paired=False):
                 dev = await bleak.BleakScanner.find_device_by_address(mac, timeout=7.0)
                 if dev is not None:
                     return dev
@@ -935,7 +935,7 @@ class MiBand7BLEMonitor:
             return None
         addr = huami[0][2]
         self._last_mac = addr
-        await self._release_bluez_connection(addr, remove_if_paired=True)
+        await self._release_bluez_connection(addr, remove_if_paired=False)
         self._log(f"[miband7] auto-selected {addr} ({huami[0][3]})")
         return addr
 
@@ -997,6 +997,17 @@ class MiBand7BLEMonitor:
                 if not services_fut.done():
                     services_fut.set_result(svcs)
 
+        def _bg_task(coro) -> None:
+            t = asyncio.create_task(coro)
+
+            def _done(fut: asyncio.Task) -> None:
+                if not fut.cancelled():
+                    exc = fut.exception()
+                    if exc is not None and self.debug:
+                        self._log(f"[ble task] {exc}")
+
+            t.add_done_callback(_done)
+
         def on_chunked_notify(_char, raw: bytearray) -> None:
             raw_bytes = bytes(raw)
             if self.debug:
@@ -1004,12 +1015,12 @@ class MiBand7BLEMonitor:
             needs_ack, decoded = self.decoder.feed(raw_bytes)
             if needs_ack:
                 ack = bytes([0x04, 0x00, self.decoder.last_handle, 0x01, self.decoder.last_count])
-                asyncio.create_task(self._write_char(client, UUID_CHUNKED_READ, ack))
+                _bg_task(self._write_char(client, UUID_CHUNKED_READ, ack))
             if decoded is not None:
                 ep, payload = decoded
                 if self.debug:
                     self._log(f"[ble ep] 0x{ep:04x}: {payload.hex()}")
-                asyncio.create_task(handle_chunked_payload(ep, payload))
+                _bg_task(handle_chunked_payload(ep, payload))
 
         last_2a37_at = [0.0]
 
@@ -1079,15 +1090,20 @@ class MiBand7BLEMonitor:
                     return time.monotonic()
 
                 last_raw_start = 0.0
-                if has_raw_sensor:
+                raw_started = False
+                connected_at = time.monotonic()
+                if has_raw_sensor and not use_zepp_hr:
                     await client.start_notify(UUID_RAW_SENSOR_DATA, on_raw_notify)
                     last_raw_start = await start_raw_stream()
+                    raw_started = True
                     self._log("[miband7] remote PPG raw sensor started (0x0001/0x0002)")
 
                 if use_zepp_hr:
                     await self._send_endpoint(client, EP_HEARTRATE, b"\x04\x01", encrypt=hr_enc)
                     self._log(f"[miband7] realtime HR started via 0x001d (encrypted={hr_enc})")
 
+                last_keepalive = time.monotonic()
+                keepalive_fails = 0
                 try:
                     while not disconnected_ev.is_set() and not self._stopped():
                         try:
@@ -1098,11 +1114,25 @@ class MiBand7BLEMonitor:
                         if self._stopped():
                             break
                         now = time.monotonic()
-                        if use_zepp_hr:
-                            await self._send_endpoint(
-                                client, EP_HEARTRATE, b"\x04\x02", encrypt=hr_enc
-                            )
-                        if has_raw_sensor:
+                        if use_zepp_hr and (now - last_keepalive) >= 3.0:
+                            last_keepalive = now
+                            try:
+                                await self._send_endpoint(
+                                    client, EP_HEARTRATE, b"\x04\x02", encrypt=hr_enc
+                                )
+                                keepalive_fails = 0
+                            except Exception as exc:
+                                keepalive_fails += 1
+                                if self.debug:
+                                    self._log(f"[miband7] keepalive error ({keepalive_fails}/3): {exc}")
+                                if keepalive_fails >= 3 or disconnected_ev.is_set():
+                                    raise
+                        if has_raw_sensor and not raw_started and (now - connected_at) > 6.0 and (now - last_2a37_at[0]) > 5.0:
+                            await client.start_notify(UUID_RAW_SENSOR_DATA, on_raw_notify)
+                            last_raw_start = await start_raw_stream()
+                            raw_started = True
+                            self._log("[miband7] 0x2A37 silent; enabled fallback PPG raw sensor (0x0001/0x0002)")
+                        if raw_started:
                             stalled = raw_pkt_stats[0] > 0.0 and (now - raw_pkt_stats[0]) > 3.5
                             no_initial = raw_pkt_stats[0] == 0.0 and (now - last_raw_start) > 4.0
                             if (stalled or no_initial) and (now - last_raw_start) > 5.0:
@@ -1118,7 +1148,7 @@ class MiBand7BLEMonitor:
                                     self._set_status(ppg.last_status)
                 finally:
                     if client.is_connected:
-                        if has_raw_sensor:
+                        if raw_started:
                             try:
                                 await self._write_char(client, UUID_RAW_SENSOR_CTRL, b"\x03")
                             except Exception:
@@ -1158,9 +1188,9 @@ class MiBand7BLEMonitor:
                 err = str(exc) or type(exc).__name__
                 mac = self._last_mac or (self.mac.strip().upper() if self.mac else None)
                 if mac and await self._is_paired_in_bluez(mac):
-                    action = await self._release_bluez_connection(mac, remove_if_paired=True)
-                    if action == "removed":
-                        retry_ticks = 10
+                    action = await self._release_bluez_connection(mac, remove_if_paired=False)
+                    if action == "disconnected":
+                        retry_ticks = 15
                 self._set_status("disconnected")
                 self._log(f"[miband7] {err}")
             for _ in range(retry_ticks):

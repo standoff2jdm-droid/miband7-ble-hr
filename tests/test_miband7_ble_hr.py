@@ -123,6 +123,6 @@ def test_bluez_auto_remove_when_paired(monkeypatch):
         await mon.run_forever()
 
     asyncio.run(run())
-    assert ("remove", "AA:BB:CC:DD:EE:FF") in calls
-    assert not paired["val"]
-    assert any("cleared BlueZ HID pairing" in ln for ln in logs)
+    assert ("disconnect", "AA:BB:CC:DD:EE:FF") in calls
+    assert ("remove", "AA:BB:CC:DD:EE:FF") not in calls
+    assert paired["val"]
